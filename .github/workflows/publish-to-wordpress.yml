@@ -1,0 +1,128 @@
+# Rankmend: publish this repository's site to WordPress on every push.
+# Works with sites made in Replit, Claude Code, Cursor or by hand.
+#
+# No secret needed: the run proves itself to WordPress with GitHub's own OIDC token
+# (the plugin must show this repository under Settings -> Rankmend -> Site from GitHub).
+# The old way still works too: set the RANKMEND_DEPLOY_KEY secret and it is used instead.
+#
+# Optional variables (GitHub repository -> Settings -> Secrets and variables -> Actions):
+#   Variable  WORDPRESS_URL        your WordPress address; already filled in below when Rankmend added this file
+#   Variable  BUILD_OUTPUT         folder holding the built site (with index.html), e.g. dist
+#   Variable  BUILD_COMMAND        optional; default "<package manager> run build"; empty for plain HTML
+#   Variable  BUILD_ENV            optional; extra settings for the build, e.g. "PORT=3000 BASE_PATH=/"
+name: Publish to WordPress
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-to-wordpress
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      WORDPRESS_URL: ${{ vars.WORDPRESS_URL || '__WORDPRESS_URL__' }}
+      BUILD_COMMAND: ${{ vars.BUILD_COMMAND }}
+      BUILD_OUTPUT: ${{ vars.BUILD_OUTPUT }}
+      BUILD_ENV: ${{ vars.BUILD_ENV }}
+      NODE_ENV: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick package manager
+        id: pm
+        run: |
+          if [ -f pnpm-lock.yaml ]; then echo "pm=pnpm" >> "$GITHUB_OUTPUT"
+          elif [ -f yarn.lock ]; then echo "pm=yarn" >> "$GITHUB_OUTPUT"
+          elif [ -f package.json ]; then echo "pm=npm" >> "$GITHUB_OUTPUT"
+          else echo "pm=none" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: pnpm/action-setup@v4
+        if: steps.pm.outputs.pm == 'pnpm'
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        if: steps.pm.outputs.pm != 'none'
+        with:
+          node-version: 24
+          cache: ${{ steps.pm.outputs.pm }}
+
+      - name: Install
+        if: steps.pm.outputs.pm != 'none'
+        run: |
+          case "${{ steps.pm.outputs.pm }}" in
+            pnpm) NODE_ENV=development pnpm install --frozen-lockfile ;;
+            yarn) NODE_ENV=development yarn install --frozen-lockfile ;;
+            npm)  NODE_ENV=development npm ci ;;
+          esac
+
+      - name: Build
+        run: |
+          cmd="$BUILD_COMMAND"
+          if [ -z "$cmd" ] && [ "${{ steps.pm.outputs.pm }}" != "none" ]; then cmd="${{ steps.pm.outputs.pm }} run build"; fi
+          if [ -n "$cmd" ]; then
+            echo "Running: $cmd"
+            env $BUILD_ENV bash -c "$cmd"
+          fi
+
+      - name: Pack the built site
+        run: |
+          out="${BUILD_OUTPUT:-dist}"
+          if [ ! -f "$out/index.html" ]; then
+            echo "::error::$out/index.html not found. Set the BUILD_OUTPUT variable to the folder holding the built site."
+            exit 1
+          fi
+          (cd "$out" && zip -qr -X "$RUNNER_TEMP/site.zip" . -x '.*' -x '*/.*')
+          ls -lh "$RUNNER_TEMP/site.zip"
+
+      - name: Send to WordPress
+        env:
+          RANKMEND_DEPLOY_KEY: ${{ secrets.RANKMEND_DEPLOY_KEY }}
+        run: |
+          if [ -z "$WORDPRESS_URL" ] || [ "$WORDPRESS_URL" = "__WORDPRESS_URL__" ]; then
+            echo "::error::Set the WORDPRESS_URL variable to your WordPress address."
+            exit 1
+          fi
+          url="${WORDPRESS_URL%/}"
+          if [ -n "$RANKMEND_DEPLOY_KEY" ]; then
+            # Old way: a stored deploy key.
+            ts=$(date +%s)
+            body_hash=$(sha256sum "$RUNNER_TEMP/site.zip" | cut -d' ' -f1)
+            sig=$(printf '%s.%s' "$ts" "$body_hash" | openssl dgst -sha256 -hmac "$RANKMEND_DEPLOY_KEY" | sed 's/^.*= //')
+            auth=(-H "x-rankmend-timestamp: $ts" -H "x-rankmend-signature: sha256=$sig")
+          else
+            # No secret: GitHub's own OIDC token proves which repository this run belongs to.
+            token=$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$url" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+            if [ -z "$token" ]; then echo "::error::Could not get the GitHub OIDC token (is 'id-token: write' in permissions?)"; exit 1; fi
+            auth=(-H "Authorization: Bearer $token")
+          fi
+          code=$(curl -sS -o "$RUNNER_TEMP/response.json" -w '%{http_code}' -X POST \
+            "$url/?rest_route=/seo-agent/v1/source/upload" \
+            -H "content-type: application/zip" \
+            "${auth[@]}" \
+            -H "x-rankmend-commit: $GITHUB_SHA" \
+            -H "x-rankmend-repo: $GITHUB_REPOSITORY" \
+            --data-binary "@$RUNNER_TEMP/site.zip")
+          cat "$RUNNER_TEMP/response.json"; echo
+          if [ "$code" != "200" ]; then echo "::error::WordPress answered HTTP $code"; exit 1; fi
+
+      - name: Check the live site
+        run: |
+          url="${WORDPRESS_URL%/}"
+          release=$(curl -sS -D - -o /dev/null "$url/" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-rankmend-release"{print $2}')
+          echo "Live release: $release"
+          case "$release" in
+            *"${GITHUB_SHA:0:7}") echo "Live and verified: $url/" ;;
+            *) echo "::warning::The home page does not show this version yet (a cache in front of WordPress may need clearing)." ;;
+          esac
